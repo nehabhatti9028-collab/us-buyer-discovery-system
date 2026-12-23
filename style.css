@@ -1,0 +1,1950 @@
+
+import os
+import re
+import json
+import sqlite3
+import html
+import time
+from pathlib import Path
+from datetime import datetime
+from urllib.parse import urlparse
+
+import streamlit as st
+import pandas as pd
+import requests
+from dotenv import load_dotenv
+from google import genai
+
+
+# ============================================================
+# 1. APPLICATION CONFIGURATION
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
+
+DB_PATH = BASE_DIR / "buyers.db"
+
+SERPER_API_KEY = os.getenv("SERPER_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-2.5-flash"
+).strip()
+
+st.set_page_config(
+    page_title="TradePilot | Buyer Intelligence",
+    page_icon="🌎",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+
+# ============================================================
+# 2. CUSTOM CSS LOADER
+# ============================================================
+
+def load_custom_css():
+    css_path = BASE_DIR / "style.css"
+
+    if css_path.exists():
+        with open(css_path, "r", encoding="utf-8") as file:
+            css = file.read()
+
+        st.markdown(
+            f"<style>{css}</style>",
+            unsafe_allow_html=True
+        )
+
+
+load_custom_css()
+
+
+# ============================================================
+# 3. DATABASE INITIALIZATION
+# ============================================================
+
+def get_connection():
+    connection = sqlite3.connect(
+        DB_PATH,
+        timeout=30,
+        check_same_thread=False
+    )
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def init_database():
+
+    connection = get_connection()
+    cursor = connection.cursor()
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS buyers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            company_name TEXT NOT NULL,
+            description TEXT,
+            website TEXT,
+            product TEXT,
+            country TEXT DEFAULT 'USA',
+            state TEXT,
+            city TEXT,
+            saved_at TEXT,
+            category TEXT DEFAULT 'Pending',
+            score INTEGER DEFAULT 0,
+            ai_reason TEXT,
+            pipeline_status TEXT DEFAULT 'New'
+        )
+    """)
+
+    existing_columns = [
+        row["name"]
+        for row in cursor.execute(
+            "PRAGMA table_info(buyers)"
+        ).fetchall()
+    ]
+
+    required_columns = {
+        "category": "TEXT DEFAULT 'Pending'",
+        "score": "INTEGER DEFAULT 0",
+        "ai_reason": "TEXT",
+        "pipeline_status": "TEXT DEFAULT 'New'",
+        "product": "TEXT",
+        "country": "TEXT DEFAULT 'USA'",
+        "state": "TEXT",
+        "city": "TEXT",
+        "saved_at": "TEXT"
+    }
+
+    for column, definition in required_columns.items():
+        if column not in existing_columns:
+            cursor.execute(
+                f"ALTER TABLE buyers ADD COLUMN {column} {definition}"
+            )
+
+    connection.commit()
+    connection.close()
+
+
+init_database()
+
+
+# ============================================================
+# 4. DATABASE OPERATIONS
+# ============================================================
+
+def get_all_buyers():
+
+    connection = get_connection()
+
+    data = connection.execute("""
+        SELECT * FROM buyers
+        ORDER BY id DESC
+    """).fetchall()
+
+    connection.close()
+
+    return [dict(row) for row in data]
+
+
+def get_buyer_by_id(buyer_id):
+
+    connection = get_connection()
+
+    row = connection.execute(
+        "SELECT * FROM buyers WHERE id = ?",
+        (buyer_id,)
+    ).fetchone()
+
+    connection.close()
+
+    return dict(row) if row else None
+
+
+def save_buyer(buyer):
+
+    connection = get_connection()
+
+    company_name = str(
+        buyer.get("company_name", "")
+    ).strip()
+
+    if not company_name:
+        connection.close()
+        return False, "Company name is required."
+
+    existing = connection.execute(
+        """
+        SELECT id FROM buyers
+        WHERE LOWER(company_name) = LOWER(?)
+        AND LOWER(COALESCE(website, '')) = LOWER(?)
+        """,
+        (
+            company_name,
+            str(buyer.get("website", "")).strip()
+        )
+    ).fetchone()
+
+    if existing:
+        connection.close()
+        return False, "This buyer already exists."
+
+    connection.execute("""
+        INSERT INTO buyers (
+            company_name,
+            description,
+            website,
+            product,
+            country,
+            state,
+            city,
+            saved_at,
+            category,
+            score,
+            ai_reason,
+            pipeline_status
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        company_name,
+        buyer.get("description", ""),
+        buyer.get("website", ""),
+        buyer.get("product", ""),
+        buyer.get("country", "USA"),
+        buyer.get("state", ""),
+        buyer.get("city", ""),
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "Pending",
+        0,
+        "",
+        "New"
+    ))
+
+    connection.commit()
+    connection.close()
+
+    return True, "Buyer saved successfully."
+
+
+def save_ai_result(buyer_id, category, score, reason):
+
+    connection = get_connection()
+
+    connection.execute("""
+        UPDATE buyers
+        SET category = ?,
+            score = ?,
+            ai_reason = ?,
+            pipeline_status = 'Classified'
+        WHERE id = ?
+    """, (
+        category,
+        int(score),
+        reason,
+        buyer_id
+    ))
+
+    connection.commit()
+    connection.close()
+
+
+def update_status(buyer_id, status):
+
+    connection = get_connection()
+
+    connection.execute(
+        """
+        UPDATE buyers
+        SET pipeline_status = ?
+        WHERE id = ?
+        """,
+        (status, buyer_id)
+    )
+
+    connection.commit()
+    connection.close()
+
+
+def delete_buyer(buyer_id):
+
+    connection = get_connection()
+
+    connection.execute(
+        "DELETE FROM buyers WHERE id = ?",
+        (buyer_id,)
+    )
+
+    connection.commit()
+    connection.close()
+
+
+# ============================================================
+# 5. HELPER FUNCTIONS
+# ============================================================
+
+def safe_text(value):
+    return html.escape(str(value or ""))
+
+
+def is_valid_url(url):
+
+    if not url:
+        return False
+
+    try:
+        parsed = urlparse(url)
+
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.netloc)
+        )
+
+    except Exception:
+        return False
+
+
+def normalize_website(url):
+
+    url = str(url or "").strip()
+
+    if not url:
+        return ""
+
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    return url
+
+
+def get_statistics():
+
+    buyers = get_all_buyers()
+
+    total = len(buyers)
+
+    classified = sum(
+        1 for buyer in buyers
+        if buyer.get("category")
+        not in ("Pending", "", None)
+    )
+
+    pending = total - classified
+
+    high_potential = sum(
+        1 for buyer in buyers
+        if int(buyer.get("score") or 0) >= 75
+    )
+
+    return {
+        "total": total,
+        "classified": classified,
+        "pending": pending,
+        "high_potential": high_potential
+    }
+
+
+def navigate_to(page):
+    st.session_state.navigation = page
+
+
+# ============================================================
+# 6. SERPER API - BUYER DISCOVERY
+# ============================================================
+
+def search_buyers(product, state, city=""):
+
+    if not SERPER_API_KEY:
+        return [], "Serper API key is missing in .env."
+
+    location = state
+
+    if city:
+        location = f"{city}, {state}"
+
+    query = (
+        f"US importers distributors wholesalers "
+        f"of {product} in {location} USA"
+    )
+
+    url = "https://google.serper.dev/search"
+
+    headers = {
+        "X-API-KEY": SERPER_API_KEY,
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "q": query,
+        "gl": "us",
+        "hl": "en",
+        "num": 20
+    }
+
+    try:
+
+        response = requests.post(
+            url,
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        results = []
+
+        for item in data.get("organic", []):
+
+            company_name = item.get("title", "")
+            website = item.get("link", "")
+            description = item.get("snippet", "")
+
+            if not company_name:
+                continue
+
+            results.append({
+                "company_name": company_name,
+                "website": website,
+                "description": description,
+                "product": product,
+                "country": "USA",
+                "state": state,
+                "city": city
+            })
+
+        return results, None
+
+    except requests.exceptions.RequestException as error:
+
+        return [], f"Serper API error: {error}"
+
+    except Exception as error:
+
+        return [], f"Unexpected error: {error}"
+
+
+# ============================================================
+# 7. GEMINI AI CLASSIFICATION
+# ============================================================
+
+def classify_buyer(buyer):
+
+    if not GEMINI_API_KEY:
+        return None, "Gemini API key is missing."
+
+    try:
+
+        client = genai.Client(
+            api_key=GEMINI_API_KEY
+        )
+
+        prompt = f"""
+You are a professional B2B buyer intelligence analyst.
+
+Analyze this company for a US export business.
+
+Company: {buyer.get('company_name', '')}
+Website: {buyer.get('website', '')}
+Description: {buyer.get('description', '')}
+Product: {buyer.get('product', '')}
+
+Return ONLY valid JSON with these fields:
+
+{{
+    "category": "Importer / Wholesaler / Distributor / Retailer / Manufacturer / Other / Unclear",
+    "score": 0,
+    "reason": "Short professional explanation"
+}}
+
+Rules:
+- Score must be between 0 and 100.
+- Score should reflect relevance as a potential buyer.
+- Do not invent facts.
+- If evidence is insufficient, use Unclear.
+"""
+
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt
+        )
+
+        response_text = response.text.strip()
+
+        response_text = re.sub(
+            r"^```(?:json)?\s*",
+            "",
+            response_text
+        )
+
+        response_text = re.sub(
+            r"\s*```$",
+            "",
+            response_text
+        )
+
+        result = json.loads(response_text)
+
+        category = str(
+            result.get("category", "Unclear")
+        )
+
+        score = max(
+            0,
+            min(100, int(result.get("score", 0)))
+        )
+
+        reason = str(
+            result.get("reason", "No explanation provided.")
+        )
+
+        allowed_categories = [
+            "Importer",
+            "Wholesaler",
+            "Distributor",
+            "Retailer",
+            "Manufacturer",
+            "Other",
+            "Unclear"
+        ]
+
+        if category not in allowed_categories:
+            category = "Unclear"
+
+        return {
+            "category": category,
+            "score": score,
+            "reason": reason
+        }, None
+
+    except Exception as error:
+
+        return None, f"Gemini classification error: {error}"
+
+
+# ============================================================
+# 8. UI COMPONENTS
+# ============================================================
+
+def show_hero(title, subtitle, eyebrow="TRADEPILOT INTELLIGENCE"):
+
+    st.markdown(
+        f"""
+        <div class="hero-panel">
+            <div style="
+                color:#8faaff;
+                font-size:11px;
+                font-weight:800;
+                letter-spacing:2px;
+                margin-bottom:12px;">
+                {safe_text(eyebrow)}
+            </div>
+
+            <h1 style="
+                font-size:32px;
+                margin:0 0 10px 0;
+                color:#ffffff;">
+                {safe_text(title)}
+            </h1>
+
+            <p style="
+                color:#b4c2df;
+                font-size:14px;
+                margin:0;
+                max-width:750px;">
+                {safe_text(subtitle)}
+            </p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def show_section_title(title, description=None):
+
+    st.markdown(
+        f"""
+        <div style="margin:22px 0 14px 0;">
+            <h3 style="margin:0;color:#f1f5ff;">
+                {safe_text(title)}
+            </h3>
+            {
+                f'<p style="margin-top:5px;color:#91a0bb;">{safe_text(description)}</p>'
+                if description else ''
+            }
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def show_company_card(buyer, index):
+
+    company = safe_text(
+        buyer.get("company_name", "Unknown Company")
+    )
+
+    description = safe_text(
+        buyer.get("description", "No description available.")
+    )
+
+    website = buyer.get("website", "")
+
+    score = int(buyer.get("score") or 0)
+
+    category = safe_text(
+        buyer.get("category", "Pending")
+    )
+
+    website_html = ""
+
+    if is_valid_url(website):
+        website_html = (
+            f'<a href="{html.escape(website, quote=True)}" '
+            f'target="_blank" style="color:#83a0ff;">'
+            f'Visit Website ↗</a>'
+        )
+
+    st.markdown(
+        f"""
+        <div class="feature-card">
+            <div style="
+                display:flex;
+                justify-content:space-between;
+                gap:12px;
+                align-items:flex-start;">
+
+                <div>
+                    <div style="
+                        font-size:17px;
+                        font-weight:750;
+                        color:#ffffff;">
+                        {company}
+                    </div>
+
+                    <div style="
+                        font-size:12px;
+                        color:#91a0bb;
+                        margin-top:5px;">
+                        {category}
+                    </div>
+                </div>
+
+                <div style="
+                    background:rgba(100,133,255,.15);
+                    border:1px solid rgba(100,133,255,.3);
+                    color:#9eb2ff;
+                    padding:7px 12px;
+                    border-radius:10px;
+                    font-weight:750;">
+                    {score}/100
+                </div>
+            </div>
+
+            <p style="
+                font-size:13px;
+                line-height:1.6;
+                color:#aebbd2;
+                margin:16px 0;">
+                {description[:280]}
+            </p>
+
+            {website_html}
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def metric_card(label, value, icon, color):
+
+    st.markdown(
+        f"""
+        <div class="feature-card" style="
+            border-top:3px solid {color};
+            min-height:125px;">
+
+            <div style="
+                display:flex;
+                justify-content:space-between;
+                align-items:center;">
+
+                <span style="
+                    color:#9eacc5;
+                    font-size:12px;
+                    font-weight:650;">
+                    {safe_text(label)}
+                </span>
+
+                <span style="
+                    font-size:22px;">
+                    {icon}
+                </span>
+            </div>
+
+            <div style="
+                color:#ffffff;
+                font-size:30px;
+                font-weight:800;
+                margin-top:15px;">
+                {safe_text(value)}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# ============================================================
+# 9. SESSION STATE
+# ============================================================
+
+if "navigation" not in st.session_state:
+    st.session_state.navigation = "Overview"
+
+if "search_results" not in st.session_state:
+    st.session_state.search_results = []
+
+if "last_search_product" not in st.session_state:
+    st.session_state.last_search_product = ""
+
+if "last_search_state" not in st.session_state:
+    st.session_state.last_search_state = ""
+
+
+# ============================================================
+# 10. SIDEBAR
+# ============================================================
+
+pages = [
+    "Overview",
+    "Buyer Discovery",
+    "AI Classification",
+    "Buyer Database",
+    "Trade Pipeline",
+    "Campaign Report",
+    "Email Campaign",
+    "Settings"
+]
+
+with st.sidebar:
+
+    st.markdown(
+        """
+        <div style="padding:12px 4px 25px 4px;">
+            <div style="
+                display:flex;
+                align-items:center;
+                gap:12px;">
+
+                <div style="
+                    background:linear-gradient(135deg,#526ff0,#9665ec);
+                    width:43px;
+                    height:43px;
+                    display:flex;
+                    justify-content:center;
+                    align-items:center;
+                    border-radius:13px;
+                    font-size:22px;
+                    box-shadow:0 5px 20px rgba(100,100,255,.3);">
+                    🌎
+                </div>
+
+                <div>
+                    <div style="
+                        font-size:19px;
+                        font-weight:850;
+                        color:#ffffff;">
+                        TradePilot
+                    </div>
+
+                    <div style="
+                        font-size:10px;
+                        color:#8396ba;
+                        letter-spacing:1.5px;">
+                        BUYER INTELLIGENCE
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div style="
+            color:#7286ad;
+            font-size:10px;
+            font-weight:800;
+            letter-spacing:2px;
+            padding:5px 0 10px 5px;">
+            WORKSPACE
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    st.radio(
+        "WORKSPACE",
+        pages,
+        key="navigation",
+        label_visibility="collapsed"
+    )
+
+    st.markdown("---")
+
+    st.markdown(
+        """
+        <div style="
+            color:#7286ad;
+            font-size:10px;
+            font-weight:800;
+            letter-spacing:2px;
+            margin:15px 0 12px 5px;">
+            SYSTEM CONNECTIONS
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    serper_status = "Connected" if SERPER_API_KEY else "Not configured"
+    gemini_status = "Connected" if GEMINI_API_KEY else "Not configured"
+
+    st.markdown(
+        f"""
+        <div style="
+            background:#131f35;
+            padding:12px;
+            border-radius:10px;
+            margin-bottom:9px;
+            border:1px solid #263653;">
+
+            <div style="
+                font-size:12px;
+                color:#dce6fa;
+                font-weight:650;">
+                ◉ Serper API
+            </div>
+
+            <div style="
+                color:{'#4adea0' if SERPER_API_KEY else '#f5a65b'};
+                font-size:11px;
+                margin-top:5px;">
+                {serper_status}
+            </div>
+        </div>
+
+        <div style="
+            background:#131f35;
+            padding:12px;
+            border-radius:10px;
+            border:1px solid #263653;">
+
+            <div style="
+                font-size:12px;
+                color:#dce6fa;
+                font-weight:650;">
+                ◉ Gemini AI
+            </div>
+
+            <div style="
+                color:{'#4adea0' if GEMINI_API_KEY else '#f5a65b'};
+                font-size:11px;
+                margin-top:5px;">
+                {gemini_status}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        """
+        <div style="
+            margin-top:35px;
+            color:#637695;
+            font-size:10px;
+            text-align:center;">
+            TRADEPILOT v2.0<br>
+            PROFESSIONAL BUYER INTELLIGENCE
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# ============================================================
+# 11. GLOBAL DATA
+# ============================================================
+
+buyers = get_all_buyers()
+stats = get_statistics()
+
+page = st.session_state.navigation
+
+
+# ============================================================
+# 12. OVERVIEW PAGE
+# ============================================================
+
+if page == "Overview":
+
+    show_hero(
+        "Buyer Intelligence Dashboard",
+        "Discover, analyze and manage potential US buyers through one intelligent workspace."
+    )
+
+    st.markdown("### Business Overview")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    with col1:
+        metric_card(
+            "Total Buyers",
+            stats["total"],
+            "🏢",
+            "#6485ff"
+        )
+
+    with col2:
+        metric_card(
+            "AI Classified",
+            stats["classified"],
+            "🤖",
+            "#a17aff"
+        )
+
+    with col3:
+        metric_card(
+            "Pending Review",
+            stats["pending"],
+            "⏳",
+            "#f5b85c"
+        )
+
+    with col4:
+        metric_card(
+            "High Potential",
+            stats["high_potential"],
+            "⭐",
+            "#42d9ed"
+        )
+
+    st.markdown("")
+
+    left, right = st.columns([1.5, 1])
+
+    with left:
+
+        show_section_title(
+            "Buyer Intelligence Activity",
+            "Current database overview"
+        )
+
+        if buyers:
+
+            df = pd.DataFrame(buyers)
+
+            if "category" in df.columns:
+
+                category_counts = (
+                    df["category"]
+                    .fillna("Pending")
+                    .value_counts()
+                )
+
+                st.bar_chart(
+                    category_counts,
+                    color="#718cff"
+                )
+
+        else:
+
+            st.info(
+                "Your buyer activity will appear here after discovering and saving buyers."
+            )
+
+    with right:
+
+        show_section_title(
+            "Quick Actions",
+            "Jump directly into your workflow"
+        )
+
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h4>🔎 Buyer Discovery</h4>
+                <p>Find potential US companies and buyers.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        if st.button(
+            "Discover Buyers →",
+            use_container_width=True,
+            key="quick_discover"
+        ):
+            navigate_to("Buyer Discovery")
+            st.rerun()
+
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h4>🤖 AI Classification</h4>
+                <p>Analyze buyer relevance and potential.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        if st.button(
+            "Open AI Classification →",
+            use_container_width=True,
+            key="quick_ai"
+        ):
+            navigate_to("AI Classification")
+            st.rerun()
+
+    show_section_title(
+        "Recently Added Buyers",
+        "Your latest saved companies"
+    )
+
+    if buyers:
+
+        for index, buyer in enumerate(buyers[:5]):
+            show_company_card(buyer, index)
+
+    else:
+
+        st.info(
+            "No buyers saved yet. Start with Buyer Discovery."
+        )
+
+
+# ============================================================
+# 13. BUYER DISCOVERY PAGE
+# ============================================================
+
+elif page == "Buyer Discovery":
+
+    show_hero(
+        "US Buyer Discovery",
+        "Search for importers, wholesalers and distributors across the United States."
+    )
+
+    show_section_title(
+        "Search Configuration",
+        "Enter your product and target location"
+    )
+
+    with st.form("buyer_search_form"):
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            product = st.text_input(
+                "Product / Industry",
+                placeholder="Example: Organic Cotton, Textiles, Rice"
+            )
+
+        with col2:
+
+            states = [
+                "California",
+                "New York",
+                "Texas",
+                "Florida",
+                "New Jersey",
+                "Illinois",
+                "Georgia",
+                "Pennsylvania",
+                "Ohio",
+                "Michigan",
+                "Washington",
+                "Massachusetts",
+                "North Carolina",
+                "Virginia",
+                "Other"
+            ]
+
+            state = st.selectbox(
+                "Target US State",
+                states
+            )
+
+        city = st.text_input(
+            "City (Optional)",
+            placeholder="Example: Los Angeles"
+        )
+
+        submitted = st.form_submit_button(
+            "🔎 Discover Potential Buyers",
+            use_container_width=True
+        )
+
+    if submitted:
+
+        if not product.strip():
+
+            st.warning("Please enter a product or industry.")
+
+        else:
+
+            with st.spinner(
+                "Searching the US business landscape..."
+            ):
+
+                results, error = search_buyers(
+                    product.strip(),
+                    state,
+                    city.strip()
+                )
+
+            if error:
+
+                st.error(error)
+
+            else:
+
+                st.session_state.search_results = results
+                st.session_state.last_search_product = product
+                st.session_state.last_search_state = state
+
+                st.success(
+                    f"Found {len(results)} potential companies."
+                )
+
+    results = st.session_state.search_results
+
+    if results:
+
+        st.markdown("---")
+
+        col1, col2 = st.columns([2, 1])
+
+        with col1:
+            show_section_title(
+                "Discovery Results",
+                "Review the companies before saving them."
+            )
+
+        with col2:
+            st.metric(
+                "Companies Found",
+                len(results)
+            )
+
+        for index, buyer in enumerate(results):
+
+            with st.container(border=True):
+
+                st.markdown(
+                    f"### {index + 1}. {buyer['company_name']}"
+                )
+
+                st.write(
+                    buyer.get("description", "No description available.")
+                )
+
+                website = buyer.get("website", "")
+
+                if is_valid_url(website):
+                    st.markdown(
+                        f"[Visit Company Website ↗]({website})"
+                    )
+
+                if st.button(
+                    "＋ Save Buyer",
+                    key=f"save_discovery_{index}"
+                ):
+
+                    success, message = save_buyer(buyer)
+
+                    if success:
+                        st.success(message)
+                    else:
+                        st.warning(message)
+
+
+# ============================================================
+# 14. AI CLASSIFICATION PAGE
+# ============================================================
+
+elif page == "AI Classification":
+
+    show_hero(
+        "AI Buyer Classification",
+        "Use Gemini AI to evaluate buyer relevance, business type and potential score."
+    )
+
+    pending_buyers = [
+        buyer for buyer in buyers
+        if buyer.get("category") in ("Pending", "", None)
+    ]
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Total Buyers", len(buyers))
+    col2.metric("Pending", len(pending_buyers))
+    col3.metric("Classified", stats["classified"])
+
+    if not GEMINI_API_KEY:
+
+        st.warning(
+            "Gemini API key is not configured. Add GEMINI_API_KEY to your .env file."
+        )
+
+    if pending_buyers:
+
+        show_section_title(
+            "Bulk Classification",
+            "Analyze all pending buyers automatically."
+        )
+
+        if st.button(
+            "🤖 Classify All Pending Buyers",
+            use_container_width=True,
+            disabled=not bool(GEMINI_API_KEY)
+        ):
+
+            progress = st.progress(0)
+            status_text = st.empty()
+
+            total = len(pending_buyers)
+
+            for index, buyer in enumerate(pending_buyers):
+
+                status_text.write(
+                    f"Analyzing {buyer['company_name']}..."
+                )
+
+                result, error = classify_buyer(buyer)
+
+                if result:
+
+                    save_ai_result(
+                        buyer["id"],
+                        result["category"],
+                        result["score"],
+                        result["reason"]
+                    )
+
+                else:
+
+                    st.warning(
+                        f"{buyer['company_name']}: {error}"
+                    )
+
+                progress.progress(
+                    (index + 1) / total
+                )
+
+                time.sleep(0.2)
+
+            status_text.success(
+                "Classification process completed."
+            )
+
+            st.rerun()
+
+    else:
+
+        st.success(
+            "All saved buyers have been classified."
+        )
+
+    show_section_title(
+        "Buyer Classification Results"
+    )
+
+    if buyers:
+
+        for buyer in buyers:
+
+            with st.container(border=True):
+
+                col1, col2 = st.columns([3, 1])
+
+                with col1:
+
+                    st.markdown(
+                        f"**{buyer['company_name']}**"
+                    )
+
+                    st.caption(
+                        buyer.get("description", "")[:180]
+                    )
+
+                    st.write(
+                        f"Category: **{buyer.get('category', 'Pending')}**"
+                    )
+
+                    if buyer.get("ai_reason"):
+                        st.caption(
+                            buyer["ai_reason"]
+                        )
+
+                with col2:
+
+                    st.metric(
+                        "AI Score",
+                        f"{buyer.get('score', 0)}/100"
+                    )
+
+                    if buyer.get("category") in (
+                        "Pending",
+                        "",
+                        None
+                    ):
+
+                        if st.button(
+                            "Classify",
+                            key=f"classify_{buyer['id']}",
+                            disabled=not bool(GEMINI_API_KEY)
+                        ):
+
+                            result, error = classify_buyer(buyer)
+
+                            if result:
+
+                                save_ai_result(
+                                    buyer["id"],
+                                    result["category"],
+                                    result["score"],
+                                    result["reason"]
+                                )
+
+                                st.success("Buyer classified.")
+                                st.rerun()
+
+                            else:
+
+                                st.error(error)
+
+    else:
+
+        st.info("No buyer records available.")
+
+
+# ============================================================
+# 15. BUYER DATABASE PAGE
+# ============================================================
+
+elif page == "Buyer Database":
+
+    show_hero(
+        "Buyer Database",
+        "Manage your saved companies, search records and export buyer information."
+    )
+
+    buyers = get_all_buyers()
+
+    col1, col2 = st.columns([3, 1])
+
+    with col1:
+
+        search_term = st.text_input(
+            "Search Database",
+            placeholder="Search company, category, state or product..."
+        )
+
+    with col2:
+
+        st.write("")
+        st.write("")
+
+        if buyers:
+
+            export_df = pd.DataFrame(buyers)
+
+            csv = export_df.to_csv(
+                index=False
+            ).encode("utf-8")
+
+            st.download_button(
+                "⬇ Export CSV",
+                data=csv,
+                file_name="tradepilot_buyers.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+
+    filtered = buyers
+
+    if search_term:
+
+        term = search_term.lower()
+
+        filtered = [
+            buyer for buyer in buyers
+            if term in str(buyer.get("company_name", "")).lower()
+            or term in str(buyer.get("category", "")).lower()
+            or term in str(buyer.get("state", "")).lower()
+            or term in str(buyer.get("product", "")).lower()
+        ]
+
+    st.metric(
+        "Records Displayed",
+        len(filtered)
+    )
+
+    if filtered:
+
+        df = pd.DataFrame(filtered)
+
+        display_columns = [
+            "id",
+            "company_name",
+            "category",
+            "score",
+            "state",
+            "website",
+            "pipeline_status"
+        ]
+
+        display_columns = [
+            column for column in display_columns
+            if column in df.columns
+        ]
+
+        st.dataframe(
+            df[display_columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
+        show_section_title(
+            "Company Details",
+            "Select a buyer to view or remove a record."
+        )
+
+        buyer_options = {
+            f"{buyer['id']} - {buyer['company_name']}": buyer["id"]
+            for buyer in filtered
+        }
+
+        selected_label = st.selectbox(
+            "Select Company",
+            list(buyer_options.keys())
+        )
+
+        selected_id = buyer_options[selected_label]
+
+        selected_buyer = get_buyer_by_id(selected_id)
+
+        if selected_buyer:
+
+            st.markdown(
+                f"### {selected_buyer['company_name']}"
+            )
+
+            st.write(
+                selected_buyer.get("description", "")
+            )
+
+            st.write(
+                f"Website: {selected_buyer.get('website', 'N/A')}"
+            )
+
+            st.write(
+                f"AI Category: {selected_buyer.get('category', 'Pending')}"
+            )
+
+            st.write(
+                f"Pipeline Status: {selected_buyer.get('pipeline_status', 'New')}"
+            )
+
+            confirm_delete = st.checkbox(
+                "I confirm that I want to delete this buyer.",
+                key=f"confirm_delete_{selected_id}"
+            )
+
+            if st.button(
+                "🗑 Delete Buyer",
+                disabled=not confirm_delete
+            ):
+
+                delete_buyer(selected_id)
+
+                st.success("Buyer deleted.")
+                st.rerun()
+
+    else:
+
+        st.info("No matching buyer records found.")
+
+
+# ============================================================
+# 16. TRADE PIPELINE PAGE
+# ============================================================
+
+elif page == "Trade Pipeline":
+
+    show_hero(
+        "Trade Pipeline Management",
+        "Track your buyer journey from discovery to qualification."
+    )
+
+    buyers = get_all_buyers()
+
+    stages = [
+        "New",
+        "Classified",
+        "Contact Verified",
+        "Ready for Review",
+        "Contacted",
+        "Replied",
+        "Qualified",
+        "Not a Fit"
+    ]
+
+    if buyers:
+
+        df = pd.DataFrame(buyers)
+
+        status_counts = (
+            df["pipeline_status"]
+            .fillna("New")
+            .value_counts()
+        )
+
+        show_section_title(
+            "Pipeline Distribution"
+        )
+
+        st.bar_chart(
+            status_counts,
+            color="#8b75ff"
+        )
+
+        show_section_title(
+            "Update Buyer Stage"
+        )
+
+        buyer_options = {
+            f"{buyer['id']} - {buyer['company_name']}": buyer["id"]
+            for buyer in buyers
+        }
+
+        selected = st.selectbox(
+            "Select Buyer",
+            list(buyer_options.keys())
+        )
+
+        selected_id = buyer_options[selected]
+
+        current_buyer = get_buyer_by_id(selected_id)
+
+        current_status = current_buyer.get(
+            "pipeline_status",
+            "New"
+        )
+
+        selected_stage = st.selectbox(
+            "New Pipeline Stage",
+            stages,
+            index=(
+                stages.index(current_status)
+                if current_status in stages else 0
+            )
+        )
+
+        if st.button(
+            "Update Pipeline Stage",
+            use_container_width=True
+        ):
+
+            update_status(
+                selected_id,
+                selected_stage
+            )
+
+            st.success("Pipeline updated successfully.")
+            st.rerun()
+
+        show_section_title(
+            "Pipeline Records"
+        )
+
+        pipeline_df = pd.DataFrame(buyers)
+
+        st.dataframe(
+            pipeline_df[
+                [
+                    "company_name",
+                    "category",
+                    "score",
+                    "pipeline_status"
+                ]
+            ],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    else:
+
+        st.info(
+            "Add buyers first to start managing your pipeline."
+        )
+
+
+# ============================================================
+# 17. CAMPAIGN REPORT PAGE
+# ============================================================
+
+elif page == "Campaign Report":
+
+    show_hero(
+        "Campaign & Intelligence Report",
+        "Review your buyer discovery performance and export business intelligence data."
+    )
+
+    buyers = get_all_buyers()
+
+    if buyers:
+
+        df = pd.DataFrame(buyers)
+
+        total = len(df)
+
+        classified = len(
+            df[
+                df["category"].fillna("Pending")
+                != "Pending"
+            ]
+        )
+
+        average_score = (
+            pd.to_numeric(
+                df["score"],
+                errors="coerce"
+            ).fillna(0).mean()
+        )
+
+        qualified = len(
+            df[
+                df["pipeline_status"] == "Qualified"
+            ]
+        )
+
+        col1, col2, col3, col4 = st.columns(4)
+
+        col1.metric("Total Companies", total)
+        col2.metric("AI Classified", classified)
+        col3.metric("Average Score", f"{average_score:.1f}")
+        col4.metric("Qualified Buyers", qualified)
+
+        show_section_title(
+            "Buyer Category Distribution"
+        )
+
+        category_counts = (
+            df["category"]
+            .fillna("Pending")
+            .value_counts()
+        )
+
+        st.bar_chart(
+            category_counts,
+            color="#6485ff"
+        )
+
+        show_section_title(
+            "Pipeline Performance"
+        )
+
+        pipeline_counts = (
+            df["pipeline_status"]
+            .fillna("New")
+            .value_counts()
+        )
+
+        st.bar_chart(
+            pipeline_counts,
+            color="#9a7bff"
+        )
+
+        show_section_title(
+            "Export Intelligence Report"
+        )
+
+        report_csv = df.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            "⬇ Download Full Campaign Report",
+            data=report_csv,
+            file_name="tradepilot_campaign_report.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+    else:
+
+        st.info(
+            "Your campaign report will appear once buyer records are available."
+        )
+
+
+# ============================================================
+# 18. EMAIL CAMPAIGN PAGE
+# ============================================================
+
+elif page == "Email Campaign":
+
+    show_hero(
+        "Email Campaign Studio",
+        "Prepare professional B2B outreach messages for your potential buyers."
+    )
+
+    buyers = get_all_buyers()
+
+    if not buyers:
+
+        st.info(
+            "Save buyers first to create personalized email drafts."
+        )
+
+    else:
+
+        buyer_options = {
+            buyer["company_name"]: buyer
+            for buyer in buyers
+        }
+
+        selected_company = st.selectbox(
+            "Select Target Company",
+            list(buyer_options.keys())
+        )
+
+        selected_buyer = buyer_options[selected_company]
+
+        show_section_title(
+            "Campaign Configuration"
+        )
+
+        with st.form("email_campaign_form"):
+
+            sender_name = st.text_input(
+                "Your Name",
+                placeholder="Your name"
+            )
+
+            company_name = st.text_input(
+                "Your Business Name",
+                placeholder="Your export company"
+            )
+
+            product_name = st.text_input(
+                "Product",
+                value=selected_buyer.get("product", "")
+            )
+
+            subject = st.text_input(
+                "Email Subject",
+                value=f"Business Collaboration Opportunity - {product_name}"
+            )
+
+            submitted = st.form_submit_button(
+                "Generate Professional Email",
+                use_container_width=True
+            )
+
+        if submitted:
+
+            sender = sender_name.strip() or "[Your Name]"
+            business = company_name.strip() or "[Your Company]"
+            product_value = product_name.strip() or "[Product]"
+
+            email_body = f"""
+Dear {selected_company} Team,
+
+I hope this message finds you well.
+
+My name is {sender}, representing {business}.
+
+We are reaching out to explore a potential business collaboration
+regarding our {product_value} product range.
+
+We would appreciate the opportunity to understand your sourcing
+requirements and discuss how our products may align with your
+business needs.
+
+If this is relevant to your purchasing operations, we would be
+happy to share further product specifications, pricing and details.
+
+Thank you for your time and consideration.
+
+Best regards,
+{sender}
+{business}
+"""
+
+            st.session_state.generated_email = email_body
+            st.session_state.generated_subject = subject
+
+        if "generated_email" in st.session_state:
+
+            show_section_title(
+                "Email Preview"
+            )
+
+            st.text_input(
+                "Subject",
+                value=st.session_state.generated_subject,
+                key="email_subject_preview"
+            )
+
+            st.text_area(
+                "Message",
+                value=st.session_state.generated_email,
+                height=350,
+                key="email_body_preview"
+            )
+
+            email_text = (
+                f"Subject: {st.session_state.generated_subject}\n\n"
+                f"{st.session_state.generated_email}"
+            )
+
+            st.download_button(
+                "⬇ Download Email Draft",
+                data=email_text,
+                file_name="tradepilot_email_draft.txt",
+                mime="text/plain",
+                use_container_width=True
+            )
+
+            st.caption(
+                "This tool creates email drafts only. It does not send emails."
+            )
+
+
+# ============================================================
+# 19. SETTINGS PAGE
+# ============================================================
+
+elif page == "Settings":
+
+    show_hero(
+        "System Settings",
+        "Monitor application configuration and connected intelligence services."
+    )
+
+    show_section_title(
+        "API Connections"
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h3>🔎 Serper Search API</h3>
+                <p>Real-time web search for potential US buyers.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        if SERPER_API_KEY:
+            st.success("API key configured.")
+        else:
+            st.warning("API key not configured.")
+
+    with col2:
+
+        st.markdown(
+            """
+            <div class="feature-card">
+                <h3>🤖 Google Gemini AI</h3>
+                <p>AI-powered company classification and scoring.</p>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        if GEMINI_API_KEY:
+            st.success("API key configured.")
+        else:
+            st.warning("API key not configured.")
+
+    show_section_title(
+        "Database Information"
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+
+        st.metric(
+            "Stored Buyer Records",
+            len(get_all_buyers())
+        )
+
+    with col2:
+
+        st.metric(
+            "Database Status",
+            "Available" if DB_PATH.exists() else "Not Found"
+        )
+
+    show_section_title(
+        "Application Information"
+    )
+
+    st.markdown(
+        """
+        <div class="feature-card">
+            <h3>TradePilot Buyer Intelligence</h3>
+            <p>Version: 2.0</p>
+            <p>Framework: Streamlit</p>
+            <p>Database: SQLite</p>
+            <p>Search Engine: Serper API</p>
+            <p>AI Engine: Google Gemini</p>
+            <p>Purpose: US B2B Buyer Discovery and Intelligence</p>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+    st.caption(
+        "API keys are loaded from your local .env file."
+    )
+
+
+# ============================================================
+# 20. FOOTER
+# ============================================================
+
+st.markdown(
+    """
+    <div style="
+        margin-top:45px;
+        padding:20px 0;
+        border-top:1px solid rgba(148,163,184,.13);
+        display:flex;
+        justify-content:space-between;
+        flex-wrap:wrap;
+        gap:10px;">
+
+        <span style="
+            color:#71819e;
+            font-size:11px;">
+            © 2026 TradePilot Buyer Intelligence
+        </span>
+
+        <span style="
+            color:#71819e;
+            font-size:11px;">
+            Built for smarter B2B discovery
+        </span>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
